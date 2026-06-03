@@ -1,0 +1,11 @@
+opencv-python
+ultralytics
+transformers
+torch
+chromadb
+sentence-transformers
+ffmpeg-python
+qwen-vl-utils
+accelerate
+groq
+openai

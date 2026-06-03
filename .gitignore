@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+
+# Environment files (CRITICAL to keep API keys out of github!)
+.env
+
+# Data and Vector DB
+chroma_db/
+data/
+*.mp4
+
+# Models downloaded locally
+*.safetensors
+*.bin
+*.pt
