@@ -2,6 +2,10 @@ import argparse
 import os
 import time
 
+# GLOBAL FIX for Windows Python httpx bug
+if "SSL_CERT_FILE" in os.environ and not os.path.exists(os.environ["SSL_CERT_FILE"]):
+    del os.environ["SSL_CERT_FILE"]
+
 from ingestion.event_filter import EventFilter
 from processing.vlm_processor import VLMProcessor
 from storage.vector_db import VectorDB
@@ -59,15 +63,23 @@ def ingest_video(source, camera_id):
     print("--- Ingestion Complete ---")
 
 
-def query_system():
+def query_system(initial_question=None):
     """
-    Interactive loop for querying the system.
+    Interactive loop for querying the system, or one-shot if initial_question is provided.
     """
     print("--- Video RAG Query Interface ---")
     
     db = VectorDB()
     engine = QueryEngine(vector_db=db)
     
+    if initial_question:
+        answer = engine.answer_query(initial_question)
+        print("\n" + "="*50)
+        print("ANSWER:")
+        print(answer)
+        print("="*50)
+        return
+        
     while True:
         try:
             user_input = input("\nAsk a question about the video history (or 'quit' to exit): ")
@@ -92,6 +104,7 @@ if __name__ == "__main__":
     parser.add_argument("mode", choices=["ingest", "query"], help="Mode to run the pipeline in")
     parser.add_argument("--source", type=str, help="Video source (path or RTSP) for ingest mode")
     parser.add_argument("--camera-id", type=str, default="cam_01", help="Camera ID for ingest mode")
+    parser.add_argument("--question", type=str, help="Specific question to ask in query mode (one-shot)")
     
     args = parser.parse_args()
     
@@ -101,4 +114,4 @@ if __name__ == "__main__":
             exit(1)
         ingest_video(args.source, args.camera_id)
     elif args.mode == "query":
-        query_system()
+        query_system(initial_question=args.question)
