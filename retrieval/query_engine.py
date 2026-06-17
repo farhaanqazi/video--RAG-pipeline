@@ -9,6 +9,9 @@ class QueryEngine:
         :param vector_db: Instance of VectorDB
         :param model_id: The text LLM to use via OpenRouter
         """
+        from utils.logger import logger
+        self.logger = logger
+        
         self.vector_db = vector_db
         self.model_id = model_id
         
@@ -37,7 +40,7 @@ class QueryEngine:
         """
         Retrieve relevant video logs and synthesize an answer.
         """
-        print(f"Retrieving context for query: '{query}'")
+        self.logger.info(f"Retrieving context for query: '{query}'")
         retrieved_logs = self.vector_db.search(query, top_k=3)
         
         if not retrieved_logs:
@@ -66,7 +69,7 @@ CCTV Logs:
 User Question: {query}
 Answer:"""
 
-        print("Synthesizing answer using LLM...")
+        self.logger.info("Synthesizing answer using LLM...")
         try:
             chat_completion = self.client.chat.completions.create(
                 messages=[{"role": "user", "content": prompt}],

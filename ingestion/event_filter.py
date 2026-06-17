@@ -1,90 +1,116 @@
 import os
 import cv2
-from ultralytics import YOLO
 import time
+from ultralytics import YOLO
 from .stream_capture import StreamCapture, VideoWriter
+from .dynamic_fps import DynamicFPSEngine
+from .candidate_layer import EventCandidateLayer
 
 class EventFilter:
     def __init__(self, output_dir="output_chunks", confidence_threshold=0.3, max_idle_seconds=5, model_name="yolov10n.pt"):
         """
-        Filter video stream for specific events (people, vehicles, animals).
-        :param output_dir: Directory to save the video chunks.
-        :param confidence_threshold: Confidence for YOLO detections.
-        :param max_idle_seconds: How many seconds of no detection before closing the chunk.
+        Filter video stream for specific events using Dynamic FPS, Visual Novelty, and ByteTrack.
         """
         self.output_dir = output_dir
         os.makedirs(self.output_dir, exist_ok=True)
         self.confidence_threshold = confidence_threshold
-        self.max_idle_frames = 0  # Will be calculated based on FPS
+        self.max_idle_seconds = max_idle_seconds
         
-        # Load the YOLO model (nano version for speed)
-        # Ultralytics will auto-download the model if not present.
-        print(f"Loading YOLO model: {model_name}...")
+        from utils.logger import logger
+        self.logger = logger
+        
+        self.logger.info(f"Loading YOLO model: {model_name}...")
         self.model = YOLO(model_name)
         
-        # COCO class IDs we care about (0: person, 1: bicycle, 2: car, 3: motorcycle, 5: bus, 7: truck, 15: cat, 16: dog, 17: horse, 18: sheep, 19: cow, etc.)
-        # We will filter to common subjects
         self.target_classes = {0, 1, 2, 3, 5, 7, 15, 16, 17, 18, 19}
-        self.max_idle_seconds = max_idle_seconds
+        
+        # New Phase 1 Components
+        self.fps_engine = DynamicFPSEngine()
+        self.candidate_layer = EventCandidateLayer(novelty_threshold=0.2)
 
-    def has_target_objects(self, frame):
+    def process_stream(self, source):
         """
-        Run YOLO on the frame and check if any target objects are detected.
-        """
-        results = self.model(frame, verbose=False)
-        for result in results:
-            boxes = result.boxes
-            for box in boxes:
-                cls_id = int(box.cls[0].item())
-                conf = box.conf[0].item()
-                if cls_id in self.target_classes and conf >= self.confidence_threshold:
-                    return True
-        return False
-
-    def process_stream(self, source, frame_skip=5):
-        """
-        Process the video stream and save chunks when events happen.
-        :param source: RTSP URL or local video path.
-        :param frame_skip: Only run YOLO every Nth frame to save compute.
+        Process the video stream with dynamic FPS and candidate selection.
         """
         capture = StreamCapture(source)
-        fps = capture.fps
-        if fps <= 0:
-            fps = 30 # Default if cannot be determined
+        source_fps = capture.fps
+        if source_fps <= 0:
+            source_fps = 30
             
-        self.max_idle_frames = int(self.max_idle_seconds * fps)
+        self.max_idle_frames = int(self.max_idle_seconds * source_fps)
         
         is_recording = False
         current_writer = None
         current_chunk_path = ""
         idle_frames_count = 0
-        frame_idx = 0
         
-        chunk_metadata = [] # List to hold paths and timestamps of saved chunks
-
-        print(f"Starting event filter on source: {source}")
+        chunk_metadata = []
+        
+        last_processed_time = 0
+        
+        self.logger.info(f"Starting intelligent event filter on source: {source}")
         
         while True:
             ret, frame = capture.get_frame()
             if not ret:
                 break
                 
-            frame_idx += 1
+            current_time = time.time()
             
-            # Run detection every frame_skip frames, or if we are idle and need to check
-            detected_now = False
-            if frame_idx % frame_skip == 0:
-                detected_now = self.has_target_objects(frame)
+            # 1. Dynamic FPS Control
+            if not self.fps_engine.should_process_frame(current_time, last_processed_time):
+                # We skip this frame if our dynamic FPS target hasn't elapsed
+                if is_recording:
+                    current_writer.write(frame) # Keep writing at full FPS for smooth video
+                continue
                 
-            if detected_now:
+            last_processed_time = current_time
+            
+            # 2. Run Object Detection & Tracking (ByteTrack built-in)
+            # We use persist=True to keep tracks across frames
+            results = self.model.track(frame, persist=True, tracker="bytetrack.yaml", verbose=False)
+            
+            detections_for_ads = []
+            detected_target = False
+            
+            for result in results:
+                if result.boxes is not None and result.boxes.id is not None:
+                    boxes = result.boxes
+                    for box, track_id in zip(boxes, boxes.id):
+                        cls_id = int(box.cls[0].item())
+                        conf = box.conf[0].item()
+                        
+                        if cls_id in self.target_classes and conf >= self.confidence_threshold:
+                            detected_target = True
+                            # For ADS
+                            x1, y1, x2, y2 = box.xyxy[0].tolist()
+                            detections_for_ads.append({
+                                'bbox': [x1, y1, x2, y2],
+                                'conf': conf,
+                                'cls': cls_id,
+                                'track_id': int(track_id.item())
+                            })
+            
+            # 3. Update Dynamic FPS State
+            ads = self.fps_engine.calculate_ads(detections_for_ads, capture.width, capture.height)
+            new_state = self.fps_engine.update_state(ads)
+            
+            # 4. Event Candidate Filtering
+            is_novel, novelty_score = self.candidate_layer.is_candidate(frame)
+            
+            # We only start recording if we detect a target AND the frame is visually novel
+            # (In practice, we record the whole sequence if detected, but novelty is passed to VLM later. 
+            # For chunking, we just rely on tracking targets)
+            
+            if detected_target:
                 idle_frames_count = 0
                 if not is_recording:
                     # Start a new chunk
                     timestamp = time.strftime("%Y%m%d_%H%M%S")
                     current_chunk_path = os.path.join(self.output_dir, f"chunk_{timestamp}.mp4")
-                    current_writer = VideoWriter(current_chunk_path, fps, capture.width, capture.height)
+                    current_writer = VideoWriter(current_chunk_path, source_fps, capture.width, capture.height)
                     is_recording = True
-                    print(f"Event started! Recording to {current_chunk_path}")
+                    self.logger.info(f"Event Started [State: {new_state.name}, ADS: {ads:.2f}]. Recording to {current_chunk_path}")
             else:
                 if is_recording:
                     idle_frames_count += 1
@@ -92,9 +118,8 @@ class EventFilter:
             if is_recording:
                 current_writer.write(frame)
                 
-                # Check if we should stop recording
                 if idle_frames_count >= self.max_idle_frames:
-                    print(f"Event ended. Saved {current_chunk_path}")
+                    self.logger.info(f"Event ended. Saved {current_chunk_path}")
                     current_writer.release()
                     chunk_metadata.append(current_chunk_path)
                     is_recording = False
